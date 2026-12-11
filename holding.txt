@@ -1,0 +1,4 @@
+# Coins you are IN right now. Sell alerts only fire for coins listed here.
+# Format:  NAME  YOUR_ENTRY_PRICE_IN_USD   (the entry price is optional)
+# Example: BONK 0.00002145
+# Edit this file on GitHub when you buy, and delete the line when you sell.

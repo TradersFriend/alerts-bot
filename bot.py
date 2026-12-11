@@ -1,0 +1,343 @@
+"""
+15-minute candle alert bot for Solana coins.
+It ONLY sends phone alerts through ntfy. It never trades and never touches a wallet.
+Rules come from your Meme Coin Trading Playbook.
+"""
+import json
+import os
+import sys
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime, timezone, timedelta
+
+# ---------------- settings you can change ----------------
+MIN_LIQUIDITY_USD = 15000      # ignore coins with less liquidity than this
+MIN_CANDLES = 26               # need this many 15m candles of history
+LOOKBACK = 24                  # candles used to find the recent support low
+SL_PCT = 25                    # suggested stop loss, % below entry
+TP_PCT = 100                   # take profit 1 (sell 50%), % above entry
+SAST = timezone(timedelta(hours=2))
+ACTIVE_HOURS = range(10, 24)   # 10:00 to 23:59 SAST
+ROUND_MC_LEVELS = [100_000, 250_000, 500_000, 1_000_000, 5_000_000]
+# ----------------------------------------------------------
+
+GT = "https://api.geckoterminal.com/api/v2"
+HEADERS = {"Accept": "application/json;version=20230302", "User-Agent": "alerts-bot"}
+
+
+def get_json(url, tries=3):
+    for n in range(tries):
+        try:
+            req = urllib.request.Request(url, headers=HEADERS)
+            with urllib.request.urlopen(req, timeout=25) as r:
+                return json.load(r)
+        except urllib.error.HTTPError as e:
+            if e.code == 429 and n < tries - 1:
+                time.sleep(15)
+                continue
+            raise
+        except urllib.error.URLError:
+            if n < tries - 1:
+                time.sleep(5)
+                continue
+            raise
+
+
+def read_lines(path):
+    rows = []
+    if not os.path.exists(path):
+        return rows
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            line = line.split("#")[0].strip()
+            if line:
+                rows.append(line.split())
+    return rows
+
+
+# ---------------- data ----------------
+def find_pool(addr):
+    data = get_json(f"{GT}/networks/solana/tokens/{addr}/pools?page=1")
+    best = None
+    for p in data.get("data", []):
+        base = p.get("relationships", {}).get("base_token", {}).get("data", {}).get("id", "")
+        if not base.endswith(addr):
+            continue
+        liq = float(p["attributes"].get("reserve_in_usd") or 0)
+        if best is None or liq > best[0]:
+            best = (liq, p)
+    return best[1] if best else None
+
+
+def get_candles(pool_addr):
+    url = f"{GT}/networks/solana/pools/{pool_addr}/ohlcv/minute?aggregate=15&limit=100&currency=usd"
+    rows = get_json(url)["data"]["attributes"]["ohlcv_list"]
+    rows = sorted(rows, key=lambda r: r[0])
+    now = time.time()
+    out = []
+    for r in rows:
+        if r[0] + 900 <= now:  # only candles that have fully closed
+            out.append({"t": r[0], "o": float(r[1]), "h": float(r[2]),
+                        "l": float(r[3]), "c": float(r[4]), "v": float(r[5])})
+    return out
+
+
+def authority_check(addr):
+    """Returns (mint_revoked, freeze_revoked) or None if it could not be checked."""
+    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "getAccountInfo",
+                       "params": [addr, {"encoding": "jsonParsed"}]}).encode()
+    try:
+        req = urllib.request.Request("https://api.mainnet-beta.solana.com", data=body,
+                                     headers={"Content-Type": "application/json",
+                                              "User-Agent": "alerts-bot"})
+        with urllib.request.urlopen(req, timeout=20) as r:
+            res = json.load(r)
+        info = res["result"]["value"]["data"]["parsed"]["info"]
+        return info.get("mintAuthority") is None, info.get("freezeAuthority") is None
+    except Exception:
+        return None
+
+
+# ---------------- candle helpers ----------------
+def body(c): return abs(c["c"] - c["o"])
+def rng(c): return c["h"] - c["l"]
+def upper(c): return c["h"] - max(c["o"], c["c"])
+def lower(c): return min(c["o"], c["c"]) - c["l"]
+def bull(c): return c["c"] > c["o"]
+def bear(c): return c["c"] < c["o"]
+def mid(c): return (c["o"] + c["c"]) / 2
+def big(c): return rng(c) > 0 and body(c) >= 0.5 * rng(c)
+def tiny_inside(inner, outer): return body(inner) <= 0.5 * body(outer)
+
+
+def is_indecision(k):
+    r = rng(k)
+    return r > 0 and body(k) <= 0.3 * r and upper(k) >= 0.25 * r and lower(k) >= 0.25 * r
+
+
+def bullish_patterns(cs):
+    k, p, a = cs[-1], cs[-2], cs[-3]
+    r, b = rng(k), body(k)
+    found = []
+    if r <= 0:
+        return found
+    down = cs[-4]["c"] > cs[-2]["c"]
+    if b > 0.1 * r and lower(k) >= 2 * b and upper(k) <= b:
+        found.append("Hammer")
+    if b > 0.1 * r and upper(k) >= 2 * b and lower(k) <= b and down:
+        found.append("Inverted Hammer")
+    if b <= 0.1 * r and lower(k) >= 0.6 * r and upper(k) <= 0.1 * r:
+        found.append("Dragonfly Doji")
+    if b >= 0.9 * r and bull(k):
+        found.append("Bullish Marubozu")
+    if bear(p) and bull(k) and k["o"] <= p["c"] and k["c"] >= p["o"] and body(k) > body(p):
+        found.append("Bullish Engulfing")
+    if bear(p) and bull(k) and abs(p["l"] - k["l"]) <= 0.1 * max(rng(p), r):
+        found.append("Tweezer Bottom")
+    if bear(p) and big(p) and bull(k) and k["o"] < p["c"] and mid(p) < k["c"] < p["o"]:
+        found.append("Piercing Line")
+    if bear(p) and big(p) and bull(k) and k["o"] >= p["c"] and k["c"] <= p["o"] and tiny_inside(k, p):
+        found.append("Bullish Harami")
+    if bear(a) and big(a) and body(p) <= 0.3 * body(a) and bull(k) and big(k) and k["c"] > mid(a):
+        found.append("Morning Star")
+    if (bull(a) and bull(p) and bull(k) and a["c"] < p["c"] < k["c"]
+            and a["o"] <= p["o"] <= a["c"] and p["o"] <= k["o"] <= p["c"]
+            and all(upper(x) <= 0.3 * body(x) for x in (a, p, k))):
+        found.append("Three White Soldiers")
+    if (bear(a) and big(a) and bull(p) and p["o"] >= a["c"] and p["c"] <= a["o"]
+            and tiny_inside(p, a) and bull(k) and k["c"] > a["o"]):
+        found.append("Three Inside Up")
+    return found
+
+
+def bearish_patterns(cs):
+    k, p, a = cs[-1], cs[-2], cs[-3]
+    r, b = rng(k), body(k)
+    found = []
+    if r <= 0:
+        return found
+    up = cs[-4]["c"] < cs[-2]["c"]
+    if b > 0.1 * r and upper(k) >= 2 * b and lower(k) <= b and up:
+        found.append("Shooting Star")
+    if b > 0.1 * r and lower(k) >= 2 * b and upper(k) <= b and up:
+        found.append("Hanging Man")
+    if b <= 0.1 * r and upper(k) >= 0.6 * r and lower(k) <= 0.1 * r:
+        found.append("Gravestone Doji")
+    if b >= 0.9 * r and bear(k):
+        found.append("Bearish Marubozu")
+    if bull(p) and bear(k) and k["o"] >= p["c"] and k["c"] <= p["o"] and body(k) > body(p):
+        found.append("Bearish Engulfing")
+    if bull(p) and bear(k) and abs(p["h"] - k["h"]) <= 0.1 * max(rng(p), r):
+        found.append("Tweezer Top")
+    if bull(p) and big(p) and bear(k) and k["o"] > p["c"] and p["o"] < k["c"] < mid(p):
+        found.append("Dark Cloud Cover")
+    if bull(p) and big(p) and bear(k) and k["o"] <= p["c"] and k["c"] >= p["o"] and tiny_inside(k, p):
+        found.append("Bearish Harami")
+    if bull(a) and big(a) and body(p) <= 0.3 * body(a) and bear(k) and big(k) and k["c"] < mid(a):
+        found.append("Evening Star")
+    if (bear(a) and bear(p) and bear(k) and a["c"] > p["c"] > k["c"]
+            and a["c"] <= p["o"] <= a["o"] and p["c"] <= k["o"] <= p["o"]
+            and all(lower(x) <= 0.3 * body(x) for x in (a, p, k))):
+        found.append("Three Black Crows")
+    if (bull(a) and big(a) and bear(p) and p["o"] <= a["c"] and p["c"] >= a["o"]
+            and tiny_inside(p, a) and bear(k) and k["c"] < a["o"]):
+        found.append("Three Inside Down")
+    if bull(a) and bear(p) and p["o"] >= a["c"] and p["c"] <= a["o"] and bear(k) and k["c"] < p["c"]:
+        found.append("Three Outside Down")
+    return found
+
+
+def location_ok(cs, mc_scale):
+    """Is price bouncing off a real support floor or a round market-cap level?"""
+    k = cs[-1]
+    swing_low = min(c["l"] for c in cs[-1 - LOOKBACK:-1])
+    recent_low = min(c["l"] for c in cs[-3:])
+    if mc_scale > 0:
+        mc_low, mc_close = recent_low * mc_scale, k["c"] * mc_scale
+        for lvl in ROUND_MC_LEVELS:
+            if mc_low <= lvl * 1.05 and lvl * 0.95 <= mc_close <= lvl * 1.15:
+                return f"round market-cap level near ${fm(lvl)}"
+    if recent_low <= swing_low * 1.03:
+        return "bouncing off the recent low (support)"
+    return None
+
+
+# ---------------- formatting and alerts ----------------
+def fp(x):
+    return f"{x:,.4f}" if x >= 1 else f"{x:.10f}".rstrip("0")
+
+
+def fm(x):
+    if x >= 1_000_000:
+        return f"{x / 1_000_000:.2f}M".replace(".00M", "M")
+    return f"{x / 1000:.0f}K"
+
+
+def notify(title, text, priority=5, tags="", click=None):
+    topic = os.environ.get("NTFY_TOPIC", "").strip()
+    if not topic:
+        print("NTFY_TOPIC secret is missing, so no alert can be sent.")
+        return False
+    headers = {"Title": title.encode("ascii", "ignore").decode(), "Priority": str(priority)}
+    if tags:
+        headers["Tags"] = tags
+    if click:
+        headers["Click"] = click
+    try:
+        req = urllib.request.Request(f"https://ntfy.sh/{topic}", data=text.encode("utf-8"),
+                                     headers=headers, method="POST")
+        urllib.request.urlopen(req, timeout=20)
+        return True
+    except Exception as e:
+        print("ntfy send failed:", type(e).__name__)
+        return False
+
+
+# ---------------- main ----------------
+def main():
+    manual = os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
+    if not manual and datetime.now(SAST).hour not in ACTIVE_HOURS:
+        print("Outside trading hours (10:00 to 00:00 SAST). Nothing to do.")
+        return
+
+    coins = [(r[0].upper(), r[1]) for r in read_lines("coins.txt") if len(r) >= 2]
+    holding = {}
+    for r in read_lines("holding.txt"):
+        try:
+            holding[r[0].upper()] = float(r[1]) if len(r) > 1 else None
+        except ValueError:
+            holding[r[0].upper()] = None
+    if not coins:
+        print("coins.txt has no coins yet. Add lines like: NAME CONTRACT_ADDRESS")
+        return
+
+    failures, summary = 0, []
+    for name, addr in coins:
+        try:
+            pool = find_pool(addr)
+            time.sleep(2.2)
+            if not pool:
+                raise ValueError("no trading pool found")
+            pa = pool["attributes"]
+            pool_addr = pa["address"]
+            cs = get_candles(pool_addr)
+            time.sleep(2.2)
+            if len(cs) < MIN_CANDLES:
+                summary.append(f"{name}: only {len(cs)} closed candles, too new to judge")
+                continue
+            k = cs[-1]
+            fresh = 0 <= time.time() - (k["t"] + 900) < 900
+            bulls, bears = bullish_patterns(cs), bearish_patterns(cs)
+            summary.append(f"{name}: last closed candle O {fp(k['o'])} H {fp(k['h'])} "
+                           f"L {fp(k['l'])} C {fp(k['c'])} | up: {', '.join(bulls) or 'none'} "
+                           f"| down: {', '.join(bears) or 'none'}")
+            link = f"https://dexscreener.com/solana/{pool_addr}"
+            live = float(pa.get("base_token_price_usd") or k["c"])
+            mc_now = float(pa.get("market_cap_usd") or pa.get("fdv_usd") or 0)
+            scale = mc_now / live if live > 0 else 0
+
+            if name in holding:  # ---- SELL side: only for coins you told us you hold
+                entry = holding[name]
+                if fresh and bears:
+                    notify(f"SELL? {name} 15m {bears[0]}",
+                           f"Bearish pattern closed: {', '.join(bears)}\nPrice: ${fp(live)}\nCA: {addr}",
+                           5, "red_circle", link)
+                if entry:
+                    if live <= entry * (1 - SL_PCT / 100):
+                        notify(f"STOP LOSS level hit: {name}",
+                               f"Price ${fp(live)} is {SL_PCT}% or more below your entry ${fp(entry)}.\nCA: {addr}",
+                               5, "rotating_light", link)
+                    elif live >= entry * (1 + TP_PCT / 100):
+                        notify(f"TAKE PROFIT 1: {name}",
+                               f"Price ${fp(live)} is {TP_PCT}% or more above your entry ${fp(entry)}.\n"
+                               f"Playbook: sell 50% to pull your initial out.\nCA: {addr}",
+                               5, "moneybag", link)
+                continue
+
+            # ---- BUY side: every playbook check, in order
+            if not (fresh and bulls):
+                continue
+            avg_vol = sum(c["v"] for c in cs[-11:-1]) / 10
+            checks = [
+                (bull(k), "last candle is not green"),
+                (not is_indecision(k), "indecision candle"),
+                (k["v"] > avg_vol, "volume not rising"),
+                (float(pa.get("reserve_in_usd") or 0) >= MIN_LIQUIDITY_USD, "liquidity too low"),
+            ]
+            bad = [why for ok, why in checks if not ok]
+            where = location_ok(cs, scale)
+            if not where:
+                bad.append("not at support")
+            if bad:
+                print(f"{name}: pattern {bulls} rejected ({', '.join(bad)})")
+                continue
+            auth = authority_check(addr)
+            if auth and not (auth[0] and auth[1]):
+                print(f"{name}: rejected, mint or freeze authority still active")
+                continue
+            safety = ("Mint and freeze authority: revoked" if auth
+                      else "Mint/freeze authority: COULD NOT VERIFY, check in Axiom")
+            notify(f"BUY? {name} 15m {bulls[0]}",
+                   f"Pattern closed: {', '.join(bulls)}\nWhere: {where}\n"
+                   f"Price: ${fp(k['c'])}  (market cap about ${fm(mc_now) if mc_now else '?'})\n"
+                   f"Stop loss (-{SL_PCT}%): ${fp(k['c'] * (1 - SL_PCT / 100))}\n"
+                   f"Take profit 1 (+{TP_PCT}%, sell 50%): ${fp(k['c'] * (1 + TP_PCT / 100))}\n"
+                   f"Liquidity: ${float(pa.get('reserve_in_usd') or 0):,.0f}\n{safety}\n"
+                   f"CHECK YOURSELF in Axiom: top 10 holders under 25%, liquidity locked or burned.\n"
+                   f"CA: {addr}", 5, "green_circle", link)
+        except Exception as e:
+            failures += 1
+            summary.append(f"{name}: ERROR {type(e).__name__} {str(e)[:80]}")
+            print(f"{name}: failed ({type(e).__name__})")
+
+    print("\n".join(summary))
+    if manual:
+        notify("Bot test run OK" if failures < len(coins) else "Bot test run: PROBLEM",
+               "\n".join(summary)[:3500], 3, "white_check_mark")
+    if failures == len(coins):
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

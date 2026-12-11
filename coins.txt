@@ -1,0 +1,5 @@
+# One coin per line:  NAME  CONTRACT_ADDRESS
+# Copy each contract address from the coin's page in Axiom.
+# Keep this to about 10 coins so the bot stays within its time and rate limits.
+# Lines starting with # are ignored.
+SOL So11111111111111111111111111111111111111112
