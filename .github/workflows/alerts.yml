@@ -1,0 +1,15 @@
+name: alerts
+on:
+  schedule:
+    - cron: '*/15 8-21 * * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 bot.py
+        env:
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
