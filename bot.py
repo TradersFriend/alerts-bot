@@ -20,6 +20,9 @@ TP_PCT = 100                   # take profit 1 (sell 50%), % above entry
 SAST = timezone(timedelta(hours=2))
 ACTIVE_HOURS = range(10, 24)   # 10:00 to 23:59 SAST
 ROUND_MC_LEVELS = [100_000, 250_000, 500_000, 1_000_000, 5_000_000]
+AUTO_SCAN = True               # also look at Solana's trending and brand-new coins
+AUTO_MAX = 12                  # how many auto-found coins to check per run
+MAX_BUY_ALERTS = 5             # never send more than this many buy alerts in one run
 # ----------------------------------------------------------
 
 GT = "https://api.geckoterminal.com/api/v2"
@@ -234,6 +237,39 @@ def notify(title, text, priority=5, tags="", click=None):
         return False
 
 
+# ---------------- finding coins by itself ----------------
+SKIP_BASES = {"So11111111111111111111111111111111111111112",   # wrapped SOL
+              "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",   # USDC
+              "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB"}   # USDT
+
+
+def discover(skip_addrs):
+    """Solana trending + newly created pools, best liquid ones first."""
+    found = {}
+    for path in ("trending_pools", "new_pools"):
+        try:
+            data = get_json(f"{GT}/networks/solana/{path}?page=1")
+        except Exception as e:
+            print(f"auto-scan {path} failed ({type(e).__name__})")
+            continue
+        time.sleep(2.2)
+        for p in data.get("data", []):
+            try:
+                a = p["attributes"]
+                base = p["relationships"]["base_token"]["data"]["id"].replace("solana_", "", 1)
+                if base in SKIP_BASES or base in skip_addrs or base in found:
+                    continue
+                if float(a.get("reserve_in_usd") or 0) < MIN_LIQUIDITY_USD:
+                    continue
+                vol = float((a.get("volume_usd") or {}).get("h24") or 0)
+                name = a["name"].split(" / ")[0].strip().upper()
+                found[base] = {"name": name, "addr": base, "pool": p, "vol": vol}
+            except Exception:
+                continue
+    best = sorted(found.values(), key=lambda x: x["vol"], reverse=True)
+    return best[:AUTO_MAX]
+
+
 # ---------------- main ----------------
 def main():
     manual = os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
@@ -248,36 +284,48 @@ def main():
             holding[r[0].upper()] = float(r[1]) if len(r) > 1 else None
         except ValueError:
             holding[r[0].upper()] = None
-    if not coins:
-        print("coins.txt has no coins yet. Add lines like: NAME CONTRACT_ADDRESS")
+
+    targets = [(n, a, None, False) for n, a in coins]
+    if AUTO_SCAN:
+        for d in discover({a for _, a in coins}):
+            targets.append((d["name"], d["addr"], d["pool"], True))
+    if not targets:
+        print("Nothing to check. Add lines to coins.txt like: NAME CONTRACT_ADDRESS")
         return
 
-    failures, summary = 0, []
-    for name, addr in coins:
+    failures, buys_sent, summary = 0, 0, []
+    for name, addr, pool, auto in targets:
         try:
-            pool = find_pool(addr)
-            time.sleep(2.2)
+            if pool is None:
+                pool = find_pool(addr)
+                time.sleep(2.2)
             if not pool:
                 raise ValueError("no trading pool found")
             pa = pool["attributes"]
             pool_addr = pa["address"]
             cs = get_candles(pool_addr)
             time.sleep(2.2)
+            tag = " (auto)" if auto else ""
             if len(cs) < MIN_CANDLES:
-                summary.append(f"{name}: only {len(cs)} closed candles, too new to judge")
+                summary.append(f"{name}{tag}: only {len(cs)} closed candles, too new to judge")
                 continue
             k = cs[-1]
             fresh = 0 <= time.time() - (k["t"] + 900) < 900
             bulls, bears = bullish_patterns(cs), bearish_patterns(cs)
-            summary.append(f"{name}: last closed candle O {fp(k['o'])} H {fp(k['h'])} "
-                           f"L {fp(k['l'])} C {fp(k['c'])} | up: {', '.join(bulls) or 'none'} "
-                           f"| down: {', '.join(bears) or 'none'}")
+            if auto:
+                summary.append(f"{name}{tag}: up: {', '.join(bulls) or 'none'}")
+            else:
+                summary.append(f"{name}: last closed candle O {fp(k['o'])} H {fp(k['h'])} "
+                               f"L {fp(k['l'])} C {fp(k['c'])} | up: {', '.join(bulls) or 'none'} "
+                               f"| down: {', '.join(bears) or 'none'}")
             link = f"https://dexscreener.com/solana/{pool_addr}"
             live = float(pa.get("base_token_price_usd") or k["c"])
             mc_now = float(pa.get("market_cap_usd") or pa.get("fdv_usd") or 0)
             scale = mc_now / live if live > 0 else 0
 
-            if name in holding:  # ---- SELL side: only for coins you told us you hold
+            if name in holding:
+                if auto:
+                    continue  # sell alerts only for coins in coins.txt
                 entry = holding[name]
                 if fresh and bears:
                     notify(f"SELL? {name} 15m {bears[0]}",
@@ -296,7 +344,7 @@ def main():
                 continue
 
             # ---- BUY side: every playbook check, in order
-            if not (fresh and bulls):
+            if not (fresh and bulls) or buys_sent >= MAX_BUY_ALERTS:
                 continue
             avg_vol = sum(c["v"] for c in cs[-11:-1]) / 10
             checks = [
@@ -318,14 +366,17 @@ def main():
                 continue
             safety = ("Mint and freeze authority: revoked" if auth
                       else "Mint/freeze authority: COULD NOT VERIFY, check in Axiom")
-            notify(f"BUY? {name} 15m {bulls[0]}",
-                   f"Pattern closed: {', '.join(bulls)}\nWhere: {where}\n"
-                   f"Price: ${fp(k['c'])}  (market cap about ${fm(mc_now) if mc_now else '?'})\n"
-                   f"Stop loss (-{SL_PCT}%): ${fp(k['c'] * (1 - SL_PCT / 100))}\n"
-                   f"Take profit 1 (+{TP_PCT}%, sell 50%): ${fp(k['c'] * (1 + TP_PCT / 100))}\n"
-                   f"Liquidity: ${float(pa.get('reserve_in_usd') or 0):,.0f}\n{safety}\n"
-                   f"CHECK YOURSELF in Axiom: top 10 holders under 25%, liquidity locked or burned.\n"
-                   f"CA: {addr}", 5, "green_circle", link)
+            extra = ("\nFound by auto-scan, not in your list. If you buy it, add it to coins.txt "
+                     "and holding.txt so sell alerts work.") if auto else ""
+            if notify(f"BUY? {name} 15m {bulls[0]}",
+                      f"Pattern closed: {', '.join(bulls)}\nWhere: {where}\n"
+                      f"Price: ${fp(k['c'])}  (market cap about ${fm(mc_now) if mc_now else '?'})\n"
+                      f"Stop loss (-{SL_PCT}%): ${fp(k['c'] * (1 - SL_PCT / 100))}\n"
+                      f"Take profit 1 (+{TP_PCT}%, sell 50%): ${fp(k['c'] * (1 + TP_PCT / 100))}\n"
+                      f"Liquidity: ${float(pa.get('reserve_in_usd') or 0):,.0f}\n{safety}\n"
+                      f"CHECK YOURSELF in Axiom: top 10 holders under 25%, liquidity locked or burned.\n"
+                      f"CA: {addr}{extra}", 5, "green_circle", link):
+                buys_sent += 1
         except Exception as e:
             failures += 1
             summary.append(f"{name}: ERROR {type(e).__name__} {str(e)[:80]}")
@@ -333,9 +384,9 @@ def main():
 
     print("\n".join(summary))
     if manual:
-        notify("Bot test run OK" if failures < len(coins) else "Bot test run: PROBLEM",
+        notify("Bot test run OK" if failures < len(targets) else "Bot test run: PROBLEM",
                "\n".join(summary)[:3500], 3, "white_check_mark")
-    if failures == len(coins):
+    if failures == len(targets):
         sys.exit(1)
 
 
