@@ -22,7 +22,11 @@ ACTIVE_HOURS = range(10, 24)   # 10:00 to 23:59 SAST
 ROUND_MC_LEVELS = [100_000, 250_000, 500_000, 1_000_000, 5_000_000]
 AUTO_SCAN = True               # also look at Solana's trending and brand-new coins
 AUTO_MAX = 12                  # how many auto-found coins to check per run
-MAX_BUY_ALERTS = 5             # never send more than this many buy alerts in one run
+MAX_BUY_ALERTS = 2             # at most this many buy alerts per run, the rest wait for the next run
+FRESH_MINUTES = 45             # still alert on a signal candle that closed up to this long ago
+MAX_CHASE_PCT = 10             # skip if price already ran up more than this since the signal
+SHOW_SKIPPED = True            # send quiet "SKIPPED" messages that say why a pattern was not alerted
+MAX_SKIPPED = 4                # at most this many SKIPPED messages per run
 BUY_UNTIL_HOUR = 22            # no new BUY alerts from 22:00 SAST, so a 2-hour trade ends by midnight
 MAX_HOLD_HOURS = 2             # "time's up" alert once you have held a coin this long
 MIN_AVG_RANGE_PCT = 2.0        # coin must be moving: average 15m candle range, % of price
@@ -221,11 +225,31 @@ def fm(x):
     return f"{x / 1000:.0f}K"
 
 
-def notify(title, text, priority=5, tags="", click=None):
+RECENT = ""  # text of alerts sent in the last few hours, so the same signal is never sent twice
+
+
+def load_sent():
+    topic = os.environ.get("NTFY_TOPIC", "").strip()
+    if not topic:
+        return ""
+    try:
+        req = urllib.request.Request(f"https://ntfy.sh/{topic}/json?poll=1&since=3h",
+                                     headers={"User-Agent": "alerts-bot"})
+        with urllib.request.urlopen(req, timeout=20) as r:
+            return r.read().decode("utf-8", "ignore")
+    except Exception as e:
+        print("could not read recent alerts:", type(e).__name__)
+        return ""
+
+
+def notify(title, text, priority=5, tags="", click=None, key=None):
+    global RECENT
     topic = os.environ.get("NTFY_TOPIC", "").strip()
     if not topic:
         print("NTFY_TOPIC secret is missing, so no alert can be sent.")
         return False
+    if key:
+        text = f"{text}\nid:{key}"
     headers = {"Title": title.encode("ascii", "ignore").decode(), "Priority": str(priority)}
     if tags:
         headers["Tags"] = tags
@@ -235,6 +259,8 @@ def notify(title, text, priority=5, tags="", click=None):
         req = urllib.request.Request(f"https://ntfy.sh/{topic}", data=text.encode("utf-8"),
                                      headers=headers, method="POST")
         urllib.request.urlopen(req, timeout=20)
+        if key:
+            RECENT += " " + key
         return True
     except Exception as e:
         print("ntfy send failed:", type(e).__name__)
@@ -281,6 +307,8 @@ def main():
         print("Outside trading hours (10:00 to 00:00 SAST). Nothing to do.")
         return
 
+    global RECENT
+    RECENT = load_sent()
     coins = [(r[0].upper(), r[1]) for r in read_lines("coins.txt") if len(r) >= 2]
     holding = {}  # NAME -> (entry price or None, entry time or None)
     now_sast = datetime.now(SAST)
@@ -308,7 +336,7 @@ def main():
         print("Nothing to check. Add lines to coins.txt like: NAME CONTRACT_ADDRESS")
         return
 
-    failures, buys_sent, summary = 0, 0, []
+    failures, buys_sent, skipped_sent, summary = 0, 0, 0, []
     for name, addr, pool, auto in targets:
         try:
             if pool is None:
@@ -325,7 +353,7 @@ def main():
                 summary.append(f"{name}{tag}: only {len(cs)} closed candles, too new to judge")
                 continue
             k = cs[-1]
-            fresh = 0 <= time.time() - (k["t"] + 900) < 900
+            fresh = 0 <= time.time() - (k["t"] + 900) < FRESH_MINUTES * 60
             bulls, bears = bullish_patterns(cs), bearish_patterns(cs)
             if auto:
                 summary.append(f"{name}{tag}: up: {', '.join(bulls) or 'none'}")
@@ -348,10 +376,10 @@ def main():
                            f"You have held {name} for {MAX_HOLD_HOURS}+ hours{pnl}. "
                            f"Your rule: the push should be done by now. Sell or review it, "
                            f"then delete it from holding.txt.\nCA: {addr}", 5, "alarm_clock", link)
-                if fresh and bears:
+                if fresh and bears and f"{name}-{k['t']}-sell" not in RECENT:
                     notify(f"SELL? {name} 15m {bears[0]}",
                            f"Bearish pattern closed: {', '.join(bears)}\nPrice: ${fp(live)}\nCA: {addr}",
-                           5, "red_circle", link)
+                           5, "red_circle", link, key=f"{name}-{k['t']}-sell")
                 if entry:
                     if live <= entry * (1 - SL_PCT / 100):
                         notify(f"STOP LOSS level hit: {name}",
@@ -369,6 +397,9 @@ def main():
                 continue
             if not manual and datetime.now(SAST).hour >= BUY_UNTIL_HOUR:
                 continue  # too late for a 2-hour trade to finish by midnight
+            bkey = f"{name}-{k['t']}-buy"
+            if bkey in RECENT:
+                continue  # already alerted on this exact candle
             avg_vol = sum(c["v"] for c in cs[-11:-1]) / 10
             avg_range = sum((c["h"] - c["l"]) / c["c"] for c in cs[-8:] if c["c"] > 0) / 8 * 100
             checks = [
@@ -376,25 +407,34 @@ def main():
                 (not is_indecision(k), "indecision candle"),
                 (k["v"] >= avg_vol * VOLUME_MULT, "volume not surging"),
                 (avg_range >= MIN_AVG_RANGE_PCT, "coin not moving enough"),
+                (live <= k["c"] * (1 + MAX_CHASE_PCT / 100), "price already ran up since the signal"),
                 (float(pa.get("reserve_in_usd") or 0) >= MIN_LIQUIDITY_USD, "liquidity too low"),
             ]
             bad = [why for ok, why in checks if not ok]
             where = location_ok(cs, scale)
             if not where:
                 bad.append("not at support")
+            auth = None
+            if not bad:
+                auth = authority_check(addr)
+                if auth and not (auth[0] and auth[1]):
+                    bad.append("mint or freeze authority still active")
             if bad:
                 print(f"{name}: pattern {bulls} rejected ({', '.join(bad)})")
-                continue
-            auth = authority_check(addr)
-            if auth and not (auth[0] and auth[1]):
-                print(f"{name}: rejected, mint or freeze authority still active")
+                skey = f"{name}-{k['t']}-skip"
+                if SHOW_SKIPPED and skipped_sent < MAX_SKIPPED and skey not in RECENT:
+                    if notify(f"SKIPPED {name} 15m {bulls[0]}",
+                              f"Pattern closed, but no buy alert: {', '.join(bad)}\nCA: {addr}",
+                              2, "no_entry_sign", link, key=skey):
+                        skipped_sent += 1
                 continue
             safety = ("Mint and freeze authority: revoked" if auth
                       else "Mint/freeze authority: COULD NOT VERIFY, check in Axiom")
             extra = ("\nFound by auto-scan, not in your list. If you buy it, add it to coins.txt "
                      "and holding.txt so sell alerts work.") if auto else ""
             if notify(f"BUY? {name} 15m {bulls[0]}",
-                      f"Pattern closed: {', '.join(bulls)}\nWhere: {where}\n"
+                      f"Pattern closed: {', '.join(bulls)} (candle closed "
+                      f"{datetime.fromtimestamp(k['t'] + 900, SAST).strftime('%H:%M')} SAST)\nWhere: {where}\n"
                       f"Price: ${fp(k['c'])}  (market cap about ${fm(mc_now) if mc_now else '?'})\n"
                       f"Stop loss (-{SL_PCT}%): ${fp(k['c'] * (1 - SL_PCT / 100))}\n"
                       f"Take profit 1 (+{TP_PCT}%, sell 50%): ${fp(k['c'] * (1 + TP_PCT / 100))}\n"
@@ -403,7 +443,7 @@ def main():
                       f"Liquidity: ${float(pa.get('reserve_in_usd') or 0):,.0f}\n{safety}\n"
                       f"If you buy, add to holding.txt: {name} YOUR_PRICE HH:MM (time you bought, SAST)\n"
                       f"CHECK YOURSELF in Axiom: top 10 holders under 25%, liquidity locked or burned.\n"
-                      f"CA: {addr}{extra}", 5, "green_circle", link):
+                      f"CA: {addr}{extra}", 5, "green_circle", link, key=bkey):
                 buys_sent += 1
         except Exception as e:
             failures += 1
