@@ -23,6 +23,10 @@ ROUND_MC_LEVELS = [100_000, 250_000, 500_000, 1_000_000, 5_000_000]
 AUTO_SCAN = True               # also look at Solana's trending and brand-new coins
 AUTO_MAX = 12                  # how many auto-found coins to check per run
 MAX_BUY_ALERTS = 5             # never send more than this many buy alerts in one run
+BUY_UNTIL_HOUR = 22            # no new BUY alerts from 22:00 SAST, so a 2-hour trade ends by midnight
+MAX_HOLD_HOURS = 2             # "time's up" alert once you have held a coin this long
+MIN_AVG_RANGE_PCT = 2.0        # coin must be moving: average 15m candle range, % of price
+VOLUME_MULT = 1.5              # confirming candle volume vs the average of the previous 10
 # ----------------------------------------------------------
 
 GT = "https://api.geckoterminal.com/api/v2"
@@ -278,12 +282,23 @@ def main():
         return
 
     coins = [(r[0].upper(), r[1]) for r in read_lines("coins.txt") if len(r) >= 2]
-    holding = {}
+    holding = {}  # NAME -> (entry price or None, entry time or None)
+    now_sast = datetime.now(SAST)
     for r in read_lines("holding.txt"):
+        price, when = None, None
         try:
-            holding[r[0].upper()] = float(r[1]) if len(r) > 1 else None
+            price = float(r[1]) if len(r) > 1 else None
         except ValueError:
-            holding[r[0].upper()] = None
+            pass
+        try:
+            if len(r) > 2:  # entry time as HH:MM, South African time
+                hh, mm = r[2].split(":")
+                when = now_sast.replace(hour=int(hh), minute=int(mm), second=0, microsecond=0)
+                if when > now_sast + timedelta(minutes=5):
+                    when -= timedelta(days=1)
+        except ValueError:
+            pass
+        holding[r[0].upper()] = (price, when)
 
     targets = [(n, a, None, False) for n, a in coins]
     if AUTO_SCAN:
@@ -326,7 +341,13 @@ def main():
             if name in holding:
                 if auto:
                     continue  # sell alerts only for coins in coins.txt
-                entry = holding[name]
+                entry, entry_dt = holding[name]
+                if entry_dt and datetime.now(SAST) - entry_dt >= timedelta(hours=MAX_HOLD_HOURS):
+                    pnl = f" ({(live / entry - 1) * 100:+.0f}% vs your entry)" if entry else ""
+                    notify(f"TIME'S UP: {name}",
+                           f"You have held {name} for {MAX_HOLD_HOURS}+ hours{pnl}. "
+                           f"Your rule: the push should be done by now. Sell or review it, "
+                           f"then delete it from holding.txt.\nCA: {addr}", 5, "alarm_clock", link)
                 if fresh and bears:
                     notify(f"SELL? {name} 15m {bears[0]}",
                            f"Bearish pattern closed: {', '.join(bears)}\nPrice: ${fp(live)}\nCA: {addr}",
@@ -346,11 +367,15 @@ def main():
             # ---- BUY side: every playbook check, in order
             if not (fresh and bulls) or buys_sent >= MAX_BUY_ALERTS:
                 continue
+            if not manual and datetime.now(SAST).hour >= BUY_UNTIL_HOUR:
+                continue  # too late for a 2-hour trade to finish by midnight
             avg_vol = sum(c["v"] for c in cs[-11:-1]) / 10
+            avg_range = sum((c["h"] - c["l"]) / c["c"] for c in cs[-8:] if c["c"] > 0) / 8 * 100
             checks = [
                 (bull(k), "last candle is not green"),
                 (not is_indecision(k), "indecision candle"),
-                (k["v"] > avg_vol, "volume not rising"),
+                (k["v"] >= avg_vol * VOLUME_MULT, "volume not surging"),
+                (avg_range >= MIN_AVG_RANGE_PCT, "coin not moving enough"),
                 (float(pa.get("reserve_in_usd") or 0) >= MIN_LIQUIDITY_USD, "liquidity too low"),
             ]
             bad = [why for ok, why in checks if not ok]
@@ -373,7 +398,10 @@ def main():
                       f"Price: ${fp(k['c'])}  (market cap about ${fm(mc_now) if mc_now else '?'})\n"
                       f"Stop loss (-{SL_PCT}%): ${fp(k['c'] * (1 - SL_PCT / 100))}\n"
                       f"Take profit 1 (+{TP_PCT}%, sell 50%): ${fp(k['c'] * (1 + TP_PCT / 100))}\n"
+                      f"Plan: be out by {(datetime.now(SAST) + timedelta(hours=MAX_HOLD_HOURS)).strftime('%H:%M')} "
+                      f"SAST if the push is not done.\n"
                       f"Liquidity: ${float(pa.get('reserve_in_usd') or 0):,.0f}\n{safety}\n"
+                      f"If you buy, add to holding.txt: {name} YOUR_PRICE HH:MM (time you bought, SAST)\n"
                       f"CHECK YOURSELF in Axiom: top 10 holders under 25%, liquidity locked or burned.\n"
                       f"CA: {addr}{extra}", 5, "green_circle", link):
                 buys_sent += 1
