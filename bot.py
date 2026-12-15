@@ -21,16 +21,19 @@ SAST = timezone(timedelta(hours=2))
 ACTIVE_HOURS = range(10, 24)   # 10:00 to 23:59 SAST
 ROUND_MC_LEVELS = [100_000, 250_000, 500_000, 1_000_000, 5_000_000]
 AUTO_SCAN = True               # also look at Solana's trending and brand-new coins
-AUTO_MAX = 12                  # how many auto-found coins to check per run
+AUTO_MAX = 60                  # how many auto-found coins to check per run
 MAX_BUY_ALERTS = 2             # at most this many buy alerts per run, the rest wait for the next run
 FRESH_MINUTES = 45             # still alert on a signal candle that closed up to this long ago
 MAX_CHASE_PCT = 10             # skip if price already ran up more than this since the signal
 SHOW_SKIPPED = True            # send quiet "SKIPPED" messages that say why a pattern was not alerted
 MAX_SKIPPED = 4                # at most this many SKIPPED messages per run
+MIN_VOLUME_24H = 30000          # auto-scan skips coins that traded less than this in 24 hours
+MIN_VOLUME_1H = 2000           # ...or less than this in the last hour (dead coins)
+RUN_BUDGET_SECONDS = 600       # stop scanning after 10 minutes so runs never pile up
 BUY_UNTIL_HOUR = 22            # no new BUY alerts from 22:00 SAST, so a 2-hour trade ends by midnight
 MAX_HOLD_HOURS = 2             # "time's up" alert once you have held a coin this long
-MIN_AVG_RANGE_PCT = 2.0        # coin must be moving: average 15m candle range, % of price
-VOLUME_MULT = 1.5              # confirming candle volume vs the average of the previous 10
+MIN_AVG_RANGE_PCT = 0.5        # only drops coins that are basically flat: average 15m candle range, % of price
+VOLUME_MULT = 1.0              # confirming candle volume vs the average of the previous 10 (1.0 = above average)
 # ----------------------------------------------------------
 
 GT = "https://api.geckoterminal.com/api/v2"
@@ -274,13 +277,17 @@ SKIP_BASES = {"So11111111111111111111111111111111111111112",   # wrapped SOL
 
 
 def discover(skip_addrs):
-    """Solana trending + newly created pools, best liquid ones first."""
+    """Many Solana pools from several lists, with dead (no volume) coins dropped."""
     found = {}
-    for path in ("trending_pools", "new_pools"):
+    sources = ([f"pools?sort=h24_volume_usd_desc&page={p}" for p in (1, 2, 3, 4)]
+               + [f"pools?sort=h24_tx_count_desc&page={p}" for p in (1, 2)]
+               + [f"trending_pools?page={p}" for p in (1, 2)]
+               + [f"new_pools?page={p}" for p in (1, 2)])
+    for path in sources:
         try:
-            data = get_json(f"{GT}/networks/solana/{path}?page=1")
+            data = get_json(f"{GT}/networks/solana/{path}")
         except Exception as e:
-            print(f"auto-scan {path} failed ({type(e).__name__})")
+            print(f"auto-scan {path.split('?')[0]} failed ({type(e).__name__})")
             continue
         time.sleep(2.2)
         for p in data.get("data", []):
@@ -291,12 +298,18 @@ def discover(skip_addrs):
                     continue
                 if float(a.get("reserve_in_usd") or 0) < MIN_LIQUIDITY_USD:
                     continue
-                vol = float((a.get("volume_usd") or {}).get("h24") or 0)
+                vols = a.get("volume_usd") or {}
+                v24 = float(vols.get("h24") or 0)
+                if "h24" in vols and v24 < MIN_VOLUME_24H:
+                    continue
+                if "h1" in vols and float(vols.get("h1") or 0) < MIN_VOLUME_1H:
+                    continue
                 name = a["name"].split(" / ")[0].strip().upper()
-                found[base] = {"name": name, "addr": base, "pool": p, "vol": vol}
+                found[base] = {"name": name, "addr": base, "pool": p, "vol": v24}
             except Exception:
                 continue
     best = sorted(found.values(), key=lambda x: x["vol"], reverse=True)
+    print(f"auto-scan found {len(found)} active coins, checking the top {min(len(best), AUTO_MAX)}")
     return best[:AUTO_MAX]
 
 
@@ -337,7 +350,11 @@ def main():
         return
 
     failures, buys_sent, skipped_sent, summary = 0, 0, 0, []
+    t0 = time.time()
     for name, addr, pool, auto in targets:
+        if time.time() - t0 > RUN_BUDGET_SECONDS:
+            summary.append("stopped early: ran out of the 10 minute budget")
+            break
         try:
             if pool is None:
                 pool = find_pool(addr)
